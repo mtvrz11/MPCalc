@@ -6,39 +6,47 @@
 #include <iostream>
 #include <string_view>
 #include "mpcalc/mpcalc.hpp"
+#include <type_traits> // pridej nahoru do main.cpp pro std::is_same_v
+
+void run_tests_step3() {
+    using namespace mpcalc;
+
+    // 1. Overeni vyslednych typu pri ruznych presnostech (compile-time)
+    MPInt<12> p12("1000000000000");
+    MPInt<16> p16("2000000000000");
+    MPInt<> punlim("3000000000000");
+
+    auto sum_12_16 = p12 + p16;
+    auto prod_16_unlim = p16 * punlim;
+    static_assert(std::is_same_v<decltype(sum_12_16), MPInt<16>>);
+    static_assert(std::is_same_v<decltype(prod_16_unlim), MPInt<Unlimited>>);
+
+    std::cout << "12B + 16B = " << sum_12_16 << "\n";
+    std::cout << "16B * Unlim = " << prod_16_unlim << "\n";
+
+    // 2. Zaporna cisla a odecitani pres nulu
+    MPInt<> a("50000000000000000000");
+    MPInt<> b("70000000000000000000");
+    std::cout << "a - b = " << (a - b) << "\n";
+    std::cout << "(-a) * (-b) = " << ((-a) * (-b)) << "\n";
+
+    // 3. Test preteceni u += a zachovani puvodni hodnoty (Strong Exception Guarantee)
+    MPInt<4> small("3000000000"); // 3 miliardy (vejde se do 4 B, max je cca 4.29 miliardy)
+    try {
+        small += MPInt<4>("2000000000"); // 5 miliard -> pretece 4 bajty!
+        std::cout << "CHYBA: Vyjimka nebyla vyhozena!\n";
+    }
+    catch (const MPIntOverflowException& e) {
+        std::cout << "OK - Vyjimka pri +=, preteceny vysledek: " << e.overflowed_value() << "\n";
+        std::cout << "OK - Puvodni hodnota small zustala nezmenena: " << small << "\n";
+    }
+}
 
 // Compile-time overeni konceptu ValidPrecision
 static_assert(mpcalc::ValidPrecision<mpcalc::Unlimited>);
 static_assert(mpcalc::ValidPrecision<4>);
 static_assert(mpcalc::ValidPrecision<32>);
 static_assert(!mpcalc::ValidPrecision<3>);
-
-void run_tests_step1() {
-    using namespace mpcalc;
-
-    // 1. Nula
-    MPInt<> zero;
-    std::cout << "Nula: is_zero=" << zero.is_zero()
-        << ", byte_size=" << zero.byte_size() << "\n";
-
-    // 2. Velke cislo (10 miliard = 2 * 2^32 + 1410065408 -> zabira 5 bajtu = 2 bloky)
-    MPInt<> big(10'000'000'000LL);
-    std::cout << "10 miliard: byte_size=" << big.byte_size()
-        << ", pocet bloku=" << big.raw_digits().size()
-        << " [0]=" << big.raw_digits()[0]
-        << ", [1]=" << big.raw_digits()[1] << "\n";
-
-    // 3. Test preteceni: 10 miliard (5 B) se nesmi vejit do MPInt<4>
-    try {
-        MPInt<4> too_small(10'000'000'000LL);
-        std::cout << "CHYBA: Vyjimka nebyla vyhozena!\n";
-    }
-    catch (const MPIntOverflowException& e) {
-        std::cout << "OK - Zachycena vyjimka: " << e.what() << "\n";
-        std::cout << "Pretecena hodnota ma velikost: "
-            << e.overflowed_value().byte_size() << " B\n";
-    }
-}
 
 void print_help(std::string_view program_name) {
     std::cout << "Pouziti: " << program_name << " <mode>\n"
@@ -65,7 +73,7 @@ int main(int argc, char* argv[]) {
         std::cout << "Rezim 2\n";
     }
     else if (mode == "3") {
-        run_tests_step1();
+        run_tests_step3();
     }
     else {
         print_help(argv[0]);
