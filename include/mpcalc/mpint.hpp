@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <vector>
 #include <bit>
@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace mpcalc {
 	inline constexpr size_t Unlimited = 0; // definice neomezene presnosti
@@ -27,6 +28,141 @@ namespace mpcalc {
 
 	class MPIntOverflowException; // dopredna deklarace
 
+	namespace detail {
+		// pomocna metody pro odstraneni uvozujicich nul
+		inline void trim_zeros(std::vector<uint32_t>& vec) noexcept {
+			while (!vec.empty() && vec.back() == 0) {
+				vec.pop_back();
+			}
+		}
+
+		// porovna absolutni hodnoty (velikosti vektoru)
+		inline std::strong_ordering compare_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) noexcept {
+			if (a.size() != b.size()) {
+				return a.size() <=> b.size(); // pokud je nektery z vektoru delsi (cislo ma vice cislic), je to cislo vetsi
+			}
+			for (size_t i = a.size(); i > 0; i--) {
+				size_t idx = i - 1;
+				if (a[idx] != b[idx]) { // nejvyznamnejsi cislice, ve ktere se cisla lisi
+					return a[idx] <=> b[idx];
+				}
+			}
+			return std::strong_ordering::equal;
+		}
+
+		// provede soucet absolutnich hodnot dvou cisel
+		inline std::vector<uint32_t> add_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+			const size_t max_len = std::max(a.size(), b.size());
+			std::vector<uint32_t> res(max_len, 0U);
+			uint64_t carry = 0;
+
+			for (size_t i = 0; i < max_len; i++) {
+				uint64_t sum = carry;
+				if (i < a.size()) {
+					sum += static_cast<uint64_t>(a[i]);
+				}
+				if (i < b.size()) {
+					sum += static_cast<uint64_t>(b[i]);
+				}
+				res[i] = static_cast<uint32_t>(sum & DigitMask);
+				carry = sum >> DigitBits;
+			}
+
+			if (carry > 0ULL)
+				res.push_back(static_cast<uint32_t>(carry));
+
+			return res;
+		}
+
+		// odecte b od a bez alokaci dalsich zdroju 
+		inline void sub_abs_in_place(std::vector<uint32_t>& a, const std::vector<uint32_t>& b) noexcept {
+			uint64_t borrow = 0;
+
+			for (size_t i = 0; i < a.size(); i++) {
+				const uint64_t ai = static_cast<uint64_t>(a[i]);
+				const uint64_t bi = (i < b.size() ? static_cast<uint64_t>(b[i]) : 0ULL) + borrow;
+
+				if (ai >= bi) {
+					a[i] = static_cast<uint32_t>(ai - bi);
+					borrow = 0;
+				}
+				else {
+					// pujcuju si 2^32 (jednotku) z vyssiho bloku (z vyssi cislice
+					a[i] = static_cast<uint32_t>((1ULL << DigitBits) + ai - bi);
+					borrow = 1;
+				}
+				if (i >= b.size() && borrow == 0) { // zastavovaci podminka
+					break;
+				}
+			}
+		}
+
+		// provede rozdil absolutnich hodnot dvou cisel, vyzaduje |a| >= |b|
+		inline std::vector<uint32_t> sub_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+			std::vector<uint32_t> res = a;
+			sub_abs_in_place(res, b);
+			return res;
+		}
+
+		// provede soucin absolutnich hodnot dvou cisel (skolni algoritmus v soustave 2^32)
+		inline std::vector<uint32_t> mul_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+			if (a.empty() || b.empty()) {
+				return {}; // pokud je jeden z cinitelu 0, je soucinem 0
+			}
+
+			std::vector<uint32_t> res(a.size() + b.size(), 0U);
+			for (size_t i = 0; i < a.size(); i++) {
+				uint64_t carry = 0;
+				const uint64_t ai = static_cast<uint64_t>(a[i]);
+				for (size_t j = 0; j < b.size(); j++) {
+					const uint64_t prod = ai * static_cast<uint64_t>(b[j]) + static_cast<uint64_t>(res[i + j]) + carry;
+					res[i + j] = static_cast<uint32_t>(prod & DigitMask);
+					carry = prod >> DigitBits;
+				}
+				res[i + b.size()] = static_cast<uint32_t>(carry);
+			}
+			return res;
+		}
+
+		// celociselne binarni deleni absolutnich hodnot, vyzaduje b != 0
+		inline std::vector<uint32_t> div_abs(const std::vector<uint32_t>& dividend, const std::vector<uint32_t>& divisor) {
+			if (detail::compare_abs(dividend, divisor) == std::strong_ordering::less) {
+				return {}; // pokud je delitel vetsi nez delenec, vysledek celociselneho deleni je 0
+			}
+
+			std::vector<uint32_t> quotient(dividend.size(), 0U);
+			std::vector<uint32_t> rem;
+
+			// prochazi delenec od nejvyssiho po nejnizsi bit
+			for (size_t i = dividend.size(); i > 0; i--) {
+				const size_t limb_idx = i - 1;
+				const int start_bit = (limb_idx == dividend.size() - 1) ? (std::bit_width(dividend[limb_idx]) - 1) : static_cast<int>(DigitBits - 1);
+
+				for (int bit = start_bit; bit >= 0; bit--) {
+					const uint32_t current_bit = (dividend[limb_idx] >> static_cast<unsigned int>(bit)) & 1U;
+					uint32_t carry = current_bit;
+
+					// posun zbytku o 1 doleva
+					for (uint32_t& rem_digit : rem) {
+						const uint32_t next_carry = rem_digit >> (DigitBits - 1);
+						rem_digit = (rem_digit << 1) | carry;
+						carry = next_carry;
+					}
+					if (carry != 0U) {
+						rem.push_back(carry);
+					}
+					if (detail::compare_abs(rem, divisor) != std::strong_ordering::less) { // delitel se vejde do zbytku -> odectu ho a zapisu 1 do podilu
+						sub_abs_in_place(rem, divisor);
+						trim_zeros(rem);
+						quotient[limb_idx] |= (1U << static_cast<unsigned int>(bit));
+					}
+				}
+			}
+			detail::trim_zeros(quotient);
+			return quotient;
+		}
+	}
+
 	template<size_t MaxBytes = Unlimited>
 		requires ValidPrecision<MaxBytes>
 	class MPInt {
@@ -36,9 +172,7 @@ namespace mpcalc {
 
 		// udrzuje zakladni podminky - zadne nuly na konci a neexistuje -0
 		void normalize() noexcept {
-			while (!digits_.empty() && digits_.back() == 0) {
-				digits_.pop_back();
-			}
+			detail::trim_zeros(digits_);
 			if (digits_.empty()) {
 				is_negative_ = false;
 			}
@@ -61,91 +195,10 @@ namespace mpcalc {
 			normalize();
 		}
 
-		// porovna absolutni hodnoty (velikosti vektoru)
-		static std::strong_ordering compare_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) noexcept {
-			if (a.size() != b.size()) {
-				return a.size() <=> b.size(); // pokud je nektery z vektoru delsi (cislo ma vice cislic), je to cislo vetsi
-			}
-			for (size_t i = a.size(); i > 0; i--) {
-				size_t idx = i - 1;
-				if (a[idx] != b[idx]) { // nejvyznamnejsi cislice, ve ktere se cisla lisi
-					return a[idx] <=> b[idx];
-				}
-			}
-			return std::strong_ordering::equal;
-		}
-
 		// umozneni propojeni vsech variant MPInt
 		template <size_t OtherBytes>
 			requires ValidPrecision<OtherBytes>
 		friend class MPInt;
-
-		// provede soucet absolutnich hodnot dvou cisel
-		static std::vector<uint32_t> add_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-			const size_t n = std::max(a.size(), b.size());
-			std::vector<uint32_t> res(n, 0U);
-			uint64_t carry = 0;
-
-			for (size_t i = 0; i < n; i++) {
-				uint64_t sum = carry;
-				if (i < a.size()) {
-					sum += static_cast<uint64_t>(a[i]);
-				}
-				if (i < b.size()) {
-					sum += static_cast<uint64_t>(b[i]);
-				}
-				res[i] = static_cast<uint32_t>(sum & DigitMask); // !!! stalo by za to vytvorit si na ta efka nejaky constexpr
-				carry = sum >> DigitBits;
-			}
-
-			if (carry > 0ULL)
-				res.push_back(static_cast<uint32_t>(carry));
-
-			return res;
-		}
-
-		// provede rozdil absolutnich hodnot dvou cisel, vyzaduje |a| >= |b|
-		static std::vector<uint32_t> sub_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-			std::vector<uint32_t> res(a.size(), 0U);
-			uint64_t borrow = 0;
-
-			for (size_t i = 0; i < a.size(); i++) {
-				const uint64_t ai = static_cast<uint64_t>(a[i]);
-				const uint64_t bi = (i < b.size() ? static_cast<uint64_t>(b[i]) : 0ULL) + borrow;
-
-				if (ai >= bi) {
-					res[i] = static_cast<uint32_t>(ai - bi);
-					borrow = 0;
-				}
-				else {
-					// pujcuju si 2^32 (jednotku) z vyssiho bloku (z vyssi cislice
-					res[i] = static_cast<uint32_t>((1ULL << 32) + ai - bi);
-					borrow = 1;
-				}
-			}
-
-			return res;
-		}
-
-		// provede soucin absolutnich hodnot dvou cisel (skolni algoritmus v soustave 2^32)
-		static std::vector<uint32_t> mul_abs(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-			if (a.empty() || b.empty()) {
-				return {}; // pokud je jeden z cinitelu 0, je soucinem 0
-			}
-
-			std::vector<uint32_t> res(a.size() + b.size(), 0U);
-			for (size_t i = 0; i < a.size(); i++) {
-				uint64_t carry = 0;
-				const uint64_t ai = static_cast<uint64_t>(a[i]);
-				for (size_t j = 0; j < b.size(); j++) {
-					const uint64_t prod = ai * static_cast<uint64_t>(b[j]) + static_cast<uint64_t>(res[i + j]) + carry;
-					res[i + j] = static_cast<uint32_t>(prod & DigitMask);
-					carry = prod >> DigitBits;
-				}
-				res[i + b.size()] = static_cast<uint32_t>(carry);
-			}
-			return res;
-		}
 
 		// secte dve cisla s libovolnymi znamenky do vysledku s neomezenou presnosti
 		static MPInt<Unlimited> add_signed_raw(
@@ -155,21 +208,21 @@ namespace mpcalc {
 			MPInt<Unlimited> raw;
 			// pokud maji oba scitanci stejne znamenko, znemanko vysledku zustava a staci secist abs. hodnoty
 			if (lhs_neg == rhs_neg) {
-				raw.digits_ = add_abs(lhs_digits, rhs_digits);
+				raw.digits_ = detail::add_abs(lhs_digits, rhs_digits);
 				raw.is_negative_ = lhs_neg;
 			}
 			else { // ruzna znamenka
-				const std::strong_ordering cmp = compare_abs(lhs_digits, rhs_digits);
+				const std::strong_ordering cmp = detail::compare_abs(lhs_digits, rhs_digits);
 				if (cmp == std::strong_ordering::equal) {
 					return raw; // vysledkem je nula (stejna hodnota, rozdilna znamenka)
 				}
 				// leva strana vetsi (v absolutni hodnote) - vysledek ma jeji znamenko a zmensi se o pravou stranu
 				if (cmp == std::strong_ordering::greater) {
-					raw.digits_ = sub_abs(lhs_digits, rhs_digits);
+					raw.digits_ = detail::sub_abs(lhs_digits, rhs_digits);
 					raw.is_negative_ = lhs_neg;
 				}
 				else {
-					raw.digits_ = sub_abs(rhs_digits, lhs_digits);
+					raw.digits_ = detail::sub_abs(rhs_digits, lhs_digits);
 					raw.is_negative_ = rhs_neg;
 				}
 			}
@@ -200,11 +253,11 @@ namespace mpcalc {
 			requires ValidPrecision<OtherBytes> && (OtherBytes != MaxBytes)
 		MPInt(MPInt<OtherBytes>&& other)
 			: digits_(std::move(other.digits_)), is_negative_(other.is_negative_) {
-			other.is_negative = false;
+			other.is_negative_ = false;
 			verify_precision();
 		}
 
-		// copy move semantika - rule of zero - RAII implementovana ve vector - diky noexcept pouziva move semantiku
+		// copy move semantika
 		MPInt(const MPInt&) = default;
 		MPInt& operator=(const MPInt&) = default;
 		MPInt(MPInt&&) noexcept = default;
@@ -257,13 +310,82 @@ namespace mpcalc {
 		MPInt& operator*=(const MPInt<R>& rhs) {
 			MPInt<Unlimited> raw;
 			if (!is_zero() && !rhs.is_zero()) {
-				raw.digits_ = mul_abs(digits_, rhs.digits_);
+				raw.digits_ = detail::mul_abs(digits_, rhs.digits_);
 				raw.is_negative_ = (is_negative_ != rhs.is_negative_);
 				raw.normalize();
 			}
 			MPInt<MaxBytes> checked(std::move(raw));
 			*this = std::move(checked);
 			return *this;
+		}
+
+		template<size_t R>
+			requires ValidPrecision<R>
+		MPInt& operator/=(const MPInt<R>& rhs) {
+			if (rhs.is_zero()) {
+				throw std::domain_error("Nelze delit nulou.");
+			}
+			
+			MPInt<Unlimited> raw;
+			if (!is_zero()) {
+				raw.digits_ = detail::div_abs(digits_, rhs.digits_);
+				raw.is_negative_ = (is_negative_ != rhs.is_negative_);
+				raw.normalize();
+			}
+			MPInt<MaxBytes> checked(std::move(raw));
+			*this = std::move(checked);
+			return *this;
+		}
+
+		// vypocet faktorialu 
+		MPInt<MaxBytes> factorial() const {
+			if (is_negative_) {
+				throw std::domain_error("Nelze udelat faktorial zaporneho cisla");
+			}
+
+			MPInt<Unlimited> raw(1LL);
+			if (is_zero()) {
+				return MPInt<MaxBytes>(std::move(raw)); // 0! = 1
+			}
+
+			// pokud ma cislo vice nez jednu cislici v soustave 2^32, tak jeho faktorial nespocitam (zabral by treba 16 GB v pameti) -> urcite to nekde pretece...
+			if (digits_.size() > 1) {
+				if constexpr (MaxBytes != Unlimited) { // podminka vyhodnocena pri prekladu
+					for (uint32_t i = 2U; i < std::numeric_limits<uint32_t>::max(); i++) {
+						raw.mul_add_u32(i, 0U);
+						if (raw.byte_size() > MaxBytes) {
+							throw MPIntOverflowException("Vysledek faktorialu pretekl maximalni velikost " + std::to_string(MaxBytes) + " bajtu", std::move(raw));
+						}
+					}
+				}
+				throw std::overflow_error("Argument faktorialu je prilis velky.");
+			}
+
+			// pro normalni cislo od 0 do 2^32
+			const uint32_t n = digits_[0];
+			constexpr uint32_t MaxFactArgument = 100000U; // nad 100000 uz nebudu dopocitavat cely vysledek pri preteceni - pojistka proti extremnim vstupum
+			bool overflowed = false;
+
+			for (uint64_t i = 2; i <= static_cast<uint64_t>(n); i++) {
+				raw.mul_add_u32(static_cast<uint32_t>(i), 0U);
+				if constexpr (MaxBytes != Unlimited) {
+					if (!overflowed && raw.byte_size() > MaxBytes) {
+						overflowed = true;
+						// pri prekroceni omezeni vratim ve vyjimce aktualni mezivysledek a nedopocitavam do konce
+						if (n > MaxFactArgument) {
+							throw MPIntOverflowException("Vysledek faktorialu pretekl maximalni velikost " + std::to_string(MaxBytes) + " bajtu.", std::move(raw));
+						}
+					}
+				}
+			}
+
+			if constexpr (MaxBytes != Unlimited) {
+				if (overflowed) {
+					throw MPIntOverflowException("Vysledek faktorialu pretekl maximalni velikost " + std::to_string(MaxBytes) + " bajtu.", std::move(raw));
+				}
+			}
+
+			return MPInt<MaxBytes>(std::move(raw)); // faktorial zachovava presnost vstupu
 		}
 
 		// vraci pocet bytu, ktere cislo aktualne zabira
@@ -285,7 +407,7 @@ namespace mpcalc {
 			if (is_negative_ != other.is_negative_) {
 				return is_negative_ ? std::strong_ordering::less : std::strong_ordering::greater;
 			}
-			const std::strong_ordering abs_cmp = compare_abs(digits_, other.digits_);
+			const std::strong_ordering abs_cmp = detail::compare_abs(digits_, other.digits_);
 			if (is_negative_) {
 				// u zapornych cisel znamena vetsi absolutni hodnota mensi cislo
 				if (abs_cmp == std::strong_ordering::less) {
@@ -298,9 +420,52 @@ namespace mpcalc {
 			}
 			return abs_cmp;
 		}
+
+		// implementace binarnich operatoru +, -, *, / s automatickym vyberem vysledne presnosti
+		template <size_t R>
+			requires ValidPrecision<R>
+		MPInt<ResultPrecision<MaxBytes, R>> operator+(const MPInt<R>& rhs) const {
+			MPInt<Unlimited> raw = add_signed_raw(digits_, is_negative_, rhs.digits_, rhs.is_negative_);
+			return MPInt<ResultPrecision<MaxBytes, R>>(std::move(raw));
+		}
+
+		template <size_t R>
+			requires ValidPrecision<R>
+		MPInt<ResultPrecision<MaxBytes, R>> operator-(const MPInt<R>& rhs) const {
+			const bool rhs_flipped_neg = !rhs.is_zero() && !rhs.is_negative_;
+			MPInt<Unlimited> raw = add_signed_raw(digits_, is_negative_, rhs.digits_, rhs_flipped_neg);
+			return MPInt<ResultPrecision<MaxBytes, R>>(std::move(raw));
+		}
+
+		template <size_t R>
+			requires ValidPrecision<R>
+		MPInt<ResultPrecision<MaxBytes, R>> operator*(const MPInt<R>& rhs) const {
+			MPInt<Unlimited> raw;
+			if (!is_zero() && !rhs.is_zero()) { // pri jednom nulovem ciniteli vratim nulu
+				raw.digits_ = detail::mul_abs(digits_, rhs.digits_);
+				raw.is_negative_ = (is_negative_ != rhs.is_negative_);
+				raw.normalize();
+			}
+			return MPInt<ResultPrecision<MaxBytes, R>>(std::move(raw));
+		}
+
+		template <size_t R>
+			requires ValidPrecision<R>
+		MPInt<ResultPrecision<MaxBytes, R>> operator/(const MPInt<R>& rhs) const {
+			if (rhs.is_zero()) {
+				throw std::domain_error("Nelze delit nulou.");
+			}
+			MPInt<Unlimited> raw;
+			if (!is_zero()) { // pokud je citatel nula, nic nedelim a vratim nulu (prazdny vektor)
+				raw.digits_ = detail::div_abs(digits_, rhs.digits_);
+				raw.is_negative_ = (is_negative_ != rhs.is_negative_);
+				raw.normalize();
+			}
+			return MPInt<ResultPrecision<MaxBytes, R>>(std::move(raw));
+		}
 	};
 
-	class MPIntOverflowException : public std::overflow_error {
+	class MPIntOverflowException final : public std::overflow_error {
 	private:
 		MPInt<Unlimited> overflowed_value_;
 
@@ -326,7 +491,7 @@ namespace mpcalc {
 				is_negative_ = false;
 
 				throw MPIntOverflowException(
-					"Cislo preteklo maximalni velikost " + std::to_string(MaxBytes) + "bytu.",
+					"Cislo preteklo maximalni velikost " + std::to_string(MaxBytes) + " bytu.",
 					std::move(overflowed)
 				);
 			}
@@ -416,13 +581,11 @@ namespace mpcalc {
 		while (!temp.empty()) {
 			uint64_t rem = 0;
 			for (size_t i = temp.size(); i > 0; i--) {
-				const uint64_t cur = (rem << 32) | temp[i - 1];
+				const uint64_t cur = (rem << DigitBits) | temp[i - 1];
 				temp[i - 1] = static_cast<uint32_t>(cur / Base10_pow9);
 				rem = cur % Base10_pow9;
 			}
-			while (!temp.empty() && temp.back() == 0U) {
-				temp.pop_back();
-			}
+			detail::trim_zeros(temp);
 			decimal_blocks.push_back(static_cast<uint32_t>(rem));
 		}
 
@@ -459,30 +622,5 @@ namespace mpcalc {
 		requires ValidPrecision<MaxBytes>
 	std::ostream& operator<<(std::ostream& os, const MPInt<MaxBytes>& value) {
 		return os << value.to_string();
-	}
-
-	// implementace binarnich operatoru +, -, * s automatickym vyberem vysledne presnosti
-	template <size_t L, size_t R>
-		requires ValidPrecision<L> && ValidPrecision<R>
-	MPInt<ResultPrecision<L, R>> operator+(const MPInt<L>& lhs, const MPInt<R>& rhs) {
-		MPInt<ResultPrecision<L, R>> result(lhs);
-		result += rhs;
-		return result;
-	}
-
-	template <size_t L, size_t R>
-		requires ValidPrecision<L>&& ValidPrecision<R>
-	MPInt<ResultPrecision<L, R>> operator-(const MPInt<L>& lhs, const MPInt<R>& rhs) {
-		MPInt<ResultPrecision<L, R>> result(lhs);
-		result -= rhs;
-		return result;
-	}
-
-	template <size_t L, size_t R>
-		requires ValidPrecision<L>&& ValidPrecision<R>
-	MPInt<ResultPrecision<L, R>> operator*(const MPInt<L>& lhs, const MPInt<R>& rhs) {
-		MPInt<ResultPrecision<L, R>> result(lhs);
-		result *= rhs;
-		return result;
 	}
 }
